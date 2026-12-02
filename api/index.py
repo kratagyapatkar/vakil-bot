@@ -4,6 +4,7 @@ Serves frontend static UI and communicates with internal 'backend' service
 via Vercel service binding (BACKEND_URL).
 """
 
+import logging
 import os
 import sys
 import httpx
@@ -18,13 +19,26 @@ app = FastAPI(
     version="1.0.0"
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+logger = logging.getLogger("vakilbot.app")
+
+# The frontend calls /api on its own origin, so CORS is off by default.
+_allowed_origins = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+if _allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
+
+# Only these request headers are passed on to the backend.
+FORWARDED_REQUEST_HEADERS = {"content-type", "accept", "accept-language", "x-admin-token"}
+EXCLUDED_RESPONSE_HEADERS = {"content-encoding", "content-length", "transfer-encoding", "connection"}
+
+
+def _forwardable_headers(request: Request) -> dict:
+    return {k: v for k, v in request.headers.items() if k.lower() in FORWARDED_REQUEST_HEADERS}
 
 # Vercel service binding automatically injects BACKEND_URL for the 'backend' service
 BACKEND_URL = os.environ.get("BACKEND_URL", "").rstrip("/")
@@ -48,7 +62,7 @@ async def serve_index():
     return JSONResponse({"status": "running", "service": "app", "message": "Frontend not found"})
 
 
-@app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
+@app.api_route("/api/{path:path}", methods=["GET", "POST"])
 async def proxy_to_backend(path: str, request: Request):
     """
     Forward client requests to the internal 'backend' service using the bound BACKEND_URL variable.
@@ -57,8 +71,7 @@ async def proxy_to_backend(path: str, request: Request):
     if BACKEND_URL:
         target_url = f"{BACKEND_URL}/api/{path}"
         body = await request.body()
-        headers = dict(request.headers)
-        headers.pop("host", None)
+        headers = _forwardable_headers(request)
 
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
@@ -69,18 +82,15 @@ async def proxy_to_backend(path: str, request: Request):
                     content=body,
                     params=request.query_params
                 )
-                excluded_headers = {"content-encoding", "content-length", "transfer-encoding", "connection"}
-                forward_headers = {k: v for k, v in resp.headers.items() if k.lower() not in excluded_headers}
+                forward_headers = {k: v for k, v in resp.headers.items() if k.lower() not in EXCLUDED_RESPONSE_HEADERS}
                 return Response(
                     content=resp.content,
                     status_code=resp.status_code,
                     headers=forward_headers
                 )
-        except Exception as e:
-            return JSONResponse(
-                status_code=502,
-                content={"error": f"Failed to communicate with internal backend service at {BACKEND_URL}: {str(e)}"}
-            )
+        except Exception:
+            logger.exception("Backend request failed")
+            return JSONResponse(status_code=502, content={"detail": "Backend service unavailable. Please try again."})
 
     # Local fallback when BACKEND_URL is not set (direct local import)
     try:
@@ -96,16 +106,15 @@ async def proxy_to_backend(path: str, request: Request):
             method=request.method,
             url=f"/api/{path}",
             content=body,
-            headers=dict(request.headers),
+            headers=_forwardable_headers(request),
             params=request.query_params
         )
+        forward_headers = {k: v for k, v in resp.headers.items() if k.lower() not in EXCLUDED_RESPONSE_HEADERS}
         return Response(
             content=resp.content,
             status_code=resp.status_code,
-            headers=dict(resp.headers)
+            headers=forward_headers
         )
-    except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Local fallback error: {str(e)}"}
-        )
+    except Exception:
+        logger.exception("Local backend dispatch failed")
+        return JSONResponse(status_code=500, content={"detail": "Backend service unavailable. Please try again."})
