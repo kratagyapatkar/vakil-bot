@@ -3,17 +3,21 @@ Legal Help Bot - FastAPI Backend
 Indian Legal Q&A System with RAG + Google Gemini
 """
 
+import hmac
+import logging
 import os
 import time
-from typing import List, Optional
-from fastapi import FastAPI, HTTPException, APIRouter
+from typing import List, Literal, Optional
+from fastapi import FastAPI, HTTPException, APIRouter, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger("vakilbot")
 
 app = FastAPI(
     title="VakilBot - Indian Legal Help Bot",
@@ -25,13 +29,17 @@ api_router = APIRouter()
 
 # ─── CORS ────────────────────────────────────────────────────────────────────
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The frontend calls the API on its own origin, so CORS is off by default.
+# Set ALLOWED_ORIGINS (comma-separated) only if another site must call the API.
+_allowed_origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+if _allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
 
 # ─── Serve frontend static files ─────────────────────────────────────────────
 
@@ -43,24 +51,29 @@ if os.path.exists(FRONTEND_DIR):
 # ─── Models ──────────────────────────────────────────────────────────────────
 
 class ChatMessage(BaseModel):
-    role: str  # "user" or "assistant"
-    content: str
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=4000)
 
 
 class ChatRequest(BaseModel):
-    message: str
-    history: Optional[List[ChatMessage]] = []
-    user_id: Optional[str] = "default_user"
-    target_language: Optional[str] = "en"  # "en", "hi", "ta", "te", etc.
-    complexity_level: Optional[str] = "new"  # "new", "intermediate", "expert"
+    message: str  # length is checked in the /chat handler for a friendly error
+    history: Optional[List[ChatMessage]] = Field(default_factory=list, max_length=20)
+    user_id: Optional[str] = Field(default="default_user", max_length=64)
+    target_language: Optional[str] = Field(default="en", max_length=10)  # "en", "hi", "ta", "te", etc.
+    complexity_level: Optional[str] = Field(default="new", max_length=20)  # "new", "intermediate", "expert"
 
 
 class FeedbackRequest(BaseModel):
-    query: str
-    answer: str
-    feedback: str  # "thumbs_up" or "thumbs_down"
-    notes: Optional[str] = ""
-    user_id: Optional[str] = "default_user"
+    query: str = Field(max_length=2000)
+    answer: str = Field(max_length=10000)
+    feedback: Literal["thumbs_up", "thumbs_down"]
+    notes: Optional[str] = Field(default="", max_length=1000)
+    user_id: Optional[str] = Field(default="default_user", max_length=64)
+
+
+class InsightRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=200)
+    insight: str = Field(min_length=1, max_length=1000)
 
 
 class SourceInfo(BaseModel):
@@ -118,12 +131,13 @@ async def health_check():
         engine = get_engine()
         return HealthResponse(
             status="healthy",
-            model="gemini-1.5-flash",
+            model="gemini-2.5-flash",
             knowledge_base_ready=engine.retriever is not None,
             version="1.0.0"
         )
-    except Exception as e:
-        raise HTTPException(status_code=503, detail=f"Service unavailable: {str(e)}")
+    except Exception:
+        logger.exception("Health check failed")
+        raise HTTPException(status_code=503, detail="Service unavailable")
 
 
 @api_router.post("/chat", response_model=ChatResponse)
@@ -167,12 +181,11 @@ async def chat(request: ChatRequest):
             response_time_ms=elapsed_ms
         )
 
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
+    except Exception:
+        logger.exception("Chat request failed")
         raise HTTPException(
             status_code=500,
-            detail=f"Error generating response: {str(e)}"
+            detail="Sorry, I couldn't generate an answer right now. Please try again."
         )
 
 
@@ -228,20 +241,29 @@ async def record_feedback(req: FeedbackRequest):
             notes=req.notes or ""
         )
         return {"status": "success", "message": "Feedback recorded"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Saving feedback failed")
+        raise HTTPException(status_code=500, detail="Could not record feedback")
 
 
 @api_router.post("/learn")
-async def add_learned_insight(topic: str, insight: str):
-    """Add a permanent learned insight to improve answers across users."""
+async def add_learned_insight(req: InsightRequest, x_admin_token: Optional[str] = Header(default=None)):
+    """
+    Add a permanent learned insight to improve answers across users.
+    Insights are injected into every user's prompt, so this is admin-only:
+    it requires the ADMIN_TOKEN env var and a matching X-Admin-Token header.
+    """
+    admin_token = os.getenv("ADMIN_TOKEN")
+    if not admin_token or not x_admin_token or not hmac.compare_digest(x_admin_token, admin_token):
+        raise HTTPException(status_code=403, detail="Forbidden")
     try:
         from memory_learning import get_learning_memory
         memory = get_learning_memory()
-        memory.add_learned_insight(topic=topic, insight=insight)
+        memory.add_learned_insight(topic=req.topic, insight=req.insight)
         return {"status": "success", "message": "Insight learned"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Saving insight failed")
+        raise HTTPException(status_code=500, detail="Could not save insight")
 
 
 # Mount API router under both root and /api prefixes for full public/internal routing compatibility
